@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="38%" r="75%">
+      <stop offset="0%" stop-color="#1A2029"/>
+      <stop offset="100%" stop-color="#0E1116"/>
+    </radialGradient>
+    <radialGradient id="heart" cx="42%" cy="34%" r="78%">
+      <stop offset="0%" stop-color="#8FC6FF"/>
+      <stop offset="55%" stop-color="#4DA3FF"/>
+      <stop offset="100%" stop-color="#2E84E6"/>
+    </radialGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="26" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- rounded background -->
+  <rect x="0" y="0" width="1024" height="1024" rx="224" fill="url(#bg)"/>
+
+  <!-- outer dial ring -->
+  <circle cx="512" cy="512" r="360" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="14"/>
+
+  <!-- crosshair -->
+  <line x1="152" y1="512" x2="872" y2="512" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="10"/>
+  <line x1="512" y1="152" x2="512" y2="872" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="10"/>
+
+  <!-- the heart -->
+  <g filter="url(#glow)" transform="translate(512,512) scale(17) translate(-12,-12.17)">
+    <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" fill="url(#heart)"/>
+  </g>
+
+  <!-- highlight -->
+  <ellipse cx="432" cy="424" rx="50" ry="32" fill="#FFFFFF" fill-opacity="0.32" transform="rotate(-28 432 424)"/>
+</svg>
