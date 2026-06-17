@@ -51,11 +51,11 @@ class HeartRateApp extends StatelessWidget {
 
 /// Turns a stream of per-frame red-channel averages into a heart rate.
 ///
-/// Pipeline: remove the slow DC baseline (blood-independent light level),
-/// low-pass the remaining AC component, then detect beats as local maxima
-/// that clear an adaptive threshold with a refractory gap. BPM is the median
-/// of the most recent inter-beat intervals, which is robust to the occasional
-/// missed or doubled beat.
+/// Pipeline: remove the slow DC baseline (blood-independent light level) and
+/// low-pass the remaining AC component, then take the FFT of a rolling window
+/// and read the heart rate off the dominant frequency in the 40–200 BPM band.
+/// A spectral peak is robust to the occasional missed or weak beat. A separate
+/// lightweight peak detector drives the beat animation only.
 class HeartRateProcessor {
   HeartRateProcessor({this.onBeat});
 
@@ -65,41 +65,59 @@ class HeartRateProcessor {
   static const int _waveLen = 160; // samples kept for the on-screen trace
   static const double _baselineAlpha = 0.012; // slow DC tracker (~high-pass)
   static const double _smoothAlpha = 0.45; // mild low-pass on the AC signal
-  static const double _minBeatGapMs = 280; // 280ms => max ~214 BPM
-  static const double _maxBeatGapMs = 1600; // 1.6s  => min ~37 BPM
-  static const double _inlierBand = 0.22; // ±22% of median counts as the same beat
-  static const int _lockBeats = 4; // consistent beats needed to lock on
+  static const double _minBeatGapMs = 280; // refractory for the beat animation
+  static const int _bufLen = 320; // analysis window (~10s at 30fps)
+  static const double _minBpm = 40;
+  static const double _maxBpm = 200;
+  static const int _estimateEvery = 6; // re-estimate every N frames (~5x/s)
+  static const int _nfft = 1024; // FFT size (zero-padded for fine resolution)
+  static const int _specBins = 96; // points in the displayed spectrum
 
   // Filter state.
   double _baseline = 0;
   bool _seeded = false;
   double _smoothed = 0;
 
-  // Peak-finding state.
+  // Peak-finding state (drives the heart animation only, not the BPM).
   double _prev = 0;
   double _prevSlope = 0;
   double _lastPeakMs = -1;
-
-  // Adaptive amplitude envelope (decaying min/max of the AC signal).
   double _envMax = 0;
   double _envMin = 0;
 
+  // Analysis buffer for the autocorrelation BPM estimate.
+  final List<double> _buf = []; // AC samples
+  final List<double> _bufT = []; // matching timestamps (ms)
+  int _sinceEstimate = 0;
+  double _bpmSmoothed = 0;
+  final List<double> _bpmHist = []; // recent raw estimates, for stability
+
   final List<double> _wave = []; // recent AC samples for display
-  final List<double> _ibis = []; // recent inter-beat intervals (ms)
+
+  // Normalised power spectrum over the [_minBpm, _maxBpm] band, for plotting.
+  final List<double> _spectrum = List<double>.filled(_specBins, 0);
 
   double bpm = 0;
   double confidence = 0; // 0..1
-  bool unsteady = false; // beats seen, but too erratic to trust yet
+  bool unsteady = false; // periodic-ish but too weak/variable to trust yet
 
   List<double> get wave => _wave;
+  List<double> get spectrum => _spectrum;
+  double get minBpm => _minBpm;
+  double get maxBpm => _maxBpm;
 
   void reset() {
     _seeded = false;
     _baseline = _smoothed = _prev = _prevSlope = 0;
     _lastPeakMs = -1;
     _envMax = _envMin = 0;
+    _buf.clear();
+    _bufT.clear();
+    _bpmHist.clear();
+    _sinceEstimate = 0;
+    _bpmSmoothed = 0;
     _wave.clear();
-    _ibis.clear();
+    _spectrum.fillRange(0, _specBins, 0);
     bpm = 0;
     confidence = 0;
     unsteady = false;
@@ -115,82 +133,207 @@ class HeartRateProcessor {
     final ac = red - _baseline;
     _smoothed += _smoothAlpha * (ac - _smoothed);
 
-    // Decaying envelope so the threshold tracks the current pulse amplitude.
-    _envMax = math.max(_smoothed, _envMax - (_envMax - _smoothed).abs() * 0.01);
-    _envMin = math.min(_smoothed, _envMin + (_smoothed - _envMin).abs() * 0.01);
-    final amplitude = _envMax - _envMin;
-    final threshold = _envMin + amplitude * 0.55;
-
     _wave.add(_smoothed);
     if (_wave.length > _waveLen) _wave.removeAt(0);
 
-    _detectPeak(tMs, threshold, amplitude);
+    _buf.add(_smoothed);
+    _bufT.add(tMs);
+    if (_buf.length > _bufLen) {
+      _buf.removeAt(0);
+      _bufT.removeAt(0);
+    }
+
+    _detectBeat(tMs);
+
+    if (++_sinceEstimate >= _estimateEvery) {
+      _sinceEstimate = 0;
+      _estimate();
+    }
 
     _prevSlope = _smoothed - _prev;
     _prev = _smoothed;
   }
 
-  void _detectPeak(double tMs, double threshold, double amplitude) {
+  /// Fires [onBeat] on each pulse upstroke peak — purely for the animation.
+  void _detectBeat(double tMs) {
+    _envMax = math.max(_smoothed, _envMax - (_envMax - _smoothed).abs() * 0.01);
+    _envMin = math.min(_smoothed, _envMin + (_smoothed - _envMin).abs() * 0.01);
+    final amplitude = _envMax - _envMin;
+    final threshold = _envMin + amplitude * 0.5;
+
     final slope = _smoothed - _prev;
-    // A local maximum is where the slope flips from rising to falling.
     final isLocalMax = _prevSlope > 0 && slope <= 0;
-    if (!isLocalMax) return;
-    if (amplitude < 1.2) return; // signal too flat to be a real pulse
-    if (_prev < threshold) return; // peak must clear the adaptive threshold
-
-    if (_lastPeakMs < 0) {
-      _lastPeakMs = tMs;
-      return;
-    }
-    final gap = tMs - _lastPeakMs;
-    if (gap < _minBeatGapMs) return; // inside refractory window
+    if (!isLocalMax || amplitude < 1.2 || _prev < threshold) return;
+    if (_lastPeakMs >= 0 && tMs - _lastPeakMs < _minBeatGapMs) return;
     _lastPeakMs = tMs;
-
-    if (gap <= _maxBeatGapMs) {
-      _ibis.add(gap);
-      if (_ibis.length > 8) _ibis.removeAt(0);
-      _recompute();
-      onBeat?.call();
-    }
+    onBeat?.call();
   }
 
-  void _recompute() {
-    if (_ibis.length < 2) {
-      confidence = 0.1 * _ibis.length;
+  /// Estimate BPM from the power spectrum of the waveform via an FFT, and build
+  /// the normalised band spectrum for display. Locking onto the dominant
+  /// frequency is robust to missed or weak individual beats.
+  void _estimate() {
+    final n = _buf.length;
+    if (n < 96) return; // need a few seconds of signal first
+
+    final span = _bufT[n - 1] - _bufT[0];
+    if (span <= 0) return;
+    final fs = (n - 1) / span * 1000; // effective sample rate (Hz)
+
+    double mean = 0;
+    for (final v in _buf) {
+      mean += v;
+    }
+    mean /= n;
+
+    // Load a Hann-windowed, mean-removed, zero-padded copy into the FFT buffers.
+    final re = List<double>.filled(_nfft, 0);
+    final im = List<double>.filled(_nfft, 0);
+    double energy = 0;
+    for (int i = 0; i < n; i++) {
+      final w = 0.5 - 0.5 * math.cos(2 * math.pi * i / (n - 1)); // Hann
+      final x = (_buf[i] - mean) * w;
+      re[i] = x;
+      energy += x * x;
+    }
+    if (energy < 1e-6) {
+      confidence = 0;
+      unsteady = false;
+      _spectrum.fillRange(0, _specBins, 0);
+      return;
+    }
+
+    _fft(re, im);
+
+    // Power spectrum up to Nyquist.
+    final half = _nfft ~/ 2;
+    final power = List<double>.filled(half + 1, 0);
+    for (int k = 0; k <= half; k++) {
+      power[k] = re[k] * re[k] + im[k] * im[k];
+    }
+
+    final binHz = fs / _nfft; // frequency step per bin
+    final kMin = math.max(1, (_minBpm / 60 / binHz).floor());
+    final kMax = math.min(half - 1, (_maxBpm / 60 / binHz).ceil());
+    if (kMax <= kMin) return;
+
+    // Dominant bin within the heart-rate band.
+    double peakP = -1;
+    int peakK = -1;
+    double bandSum = 0;
+    for (int k = kMin; k <= kMax; k++) {
+      bandSum += power[k];
+      if (power[k] > peakP) {
+        peakP = power[k];
+        peakK = k;
+      }
+    }
+    if (peakK < 1 || peakP <= 0) {
+      confidence = 0;
       unsteady = false;
       return;
     }
 
-    // Median is robust to the occasional missed/doubled beat.
-    final sorted = [..._ibis]..sort();
-    final median = sorted[sorted.length ~/ 2];
+    // Parabolic interpolation around the peak bin for sub-bin frequency.
+    double kPeak = peakK.toDouble();
+    if (peakK > kMin && peakK < kMax) {
+      final a = power[peakK - 1], b = peakP, c = power[peakK + 1];
+      final denom = a - 2 * b + c;
+      if (denom.abs() > 1e-12) {
+        final delta = 0.5 * (a - c) / denom;
+        if (delta.abs() < 1) kPeak += delta;
+      }
+    }
+    final rawBpm = kPeak * binHz * 60;
 
-    // Keep only intervals close to the median; a missed beat (~2x) or a
-    // doubled one (~0.5x) is an outlier and must not drag the estimate or
-    // the confidence around. This is what lets a high, slightly variable
-    // pulse still lock quickly.
-    final inliers =
-        _ibis.where((e) => (e - median).abs() <= median * _inlierBand).toList();
-    final base = inliers.isEmpty
-        ? median
-        : inliers.reduce((a, b) => a + b) / inliers.length;
-    bpm = 60000 / base;
+    // Build the displayed spectrum: resample the band onto a fixed BPM grid
+    // (so the x-axis is stable) and normalise to the peak.
+    for (int i = 0; i < _specBins; i++) {
+      final b = _minBpm + (_maxBpm - _minBpm) * i / (_specBins - 1);
+      final kf = b / 60 / binHz; // fractional bin for this BPM
+      final k0 = kf.floor();
+      double p;
+      if (k0 >= 0 && k0 + 1 <= half) {
+        p = power[k0] + (power[k0 + 1] - power[k0]) * (kf - k0);
+      } else {
+        p = 0;
+      }
+      _spectrum[i] = (p / peakP).clamp(0.0, 1.0);
+    }
 
-    // Agreement: of the few most recent beats, how many were inliers.
-    final recent = _ibis.length <= 5
-        ? _ibis
-        : _ibis.sublist(_ibis.length - 5);
-    final recentInliers =
-        recent.where((e) => (e - median).abs() <= median * _inlierBand).length;
-    final agreement = recentInliers / recent.length;
+    // Track recent raw estimates to gauge stability.
+    _bpmHist.add(rawBpm);
+    if (_bpmHist.length > 5) _bpmHist.removeAt(0);
 
-    // Lock after a handful of consistent beats rather than filling a long
-    // window — far quicker, especially when the heart is beating fast.
-    final coverage = (inliers.length / _lockBeats).clamp(0.0, 1.0);
-    confidence = agreement * coverage;
+    // Smooth the displayed value, but snap if it jumps a lot (real change).
+    if (_bpmSmoothed <= 0 || (rawBpm - _bpmSmoothed).abs() > 25) {
+      _bpmSmoothed = rawBpm;
+    } else {
+      _bpmSmoothed += 0.35 * (rawBpm - _bpmSmoothed);
+    }
+    bpm = _bpmSmoothed;
 
-    // Enough beats to judge, but they disagree → tell the user to hold still.
-    unsteady = _ibis.length >= 4 && agreement < 0.6;
+    // Confidence: how sharply the band energy concentrates at the peak, scaled
+    // by how steady the recent estimates have been.
+    final peakBand = peakP +
+        (peakK > kMin ? power[peakK - 1] : 0) +
+        (peakK < kMax ? power[peakK + 1] : 0);
+    final sharp = bandSum > 0 ? peakBand / bandSum : 0.0;
+    final strength = (sharp / 0.35).clamp(0.0, 1.0);
+    double steady = 1;
+    if (_bpmHist.length >= 3) {
+      final sorted = [..._bpmHist]..sort();
+      final med = sorted[sorted.length ~/ 2];
+      final agree =
+          _bpmHist.where((b) => (b - med).abs() <= med * 0.12).length /
+              _bpmHist.length;
+      steady = agree;
+    }
+    confidence = (strength * (0.4 + 0.6 * steady)).clamp(0.0, 1.0);
+    unsteady = sharp > 0.08 && confidence < 0.4;
+  }
+
+  /// In-place iterative radix-2 Cooley–Tukey FFT; [re]/[im] length must be a
+  /// power of two.
+  static void _fft(List<double> re, List<double> im) {
+    final n = re.length;
+    // Bit-reversal permutation.
+    for (int i = 1, j = 0; i < n; i++) {
+      int bit = n >> 1;
+      for (; (j & bit) != 0; bit >>= 1) {
+        j ^= bit;
+      }
+      j ^= bit;
+      if (i < j) {
+        var t = re[i];
+        re[i] = re[j];
+        re[j] = t;
+        t = im[i];
+        im[i] = im[j];
+        im[j] = t;
+      }
+    }
+    // Butterfly stages.
+    for (int len = 2; len <= n; len <<= 1) {
+      final ang = -2 * math.pi / len;
+      final wlenR = math.cos(ang), wlenI = math.sin(ang);
+      final half = len >> 1;
+      for (int i = 0; i < n; i += len) {
+        double wr = 1, wi = 0;
+        for (int k = 0; k < half; k++) {
+          final a = i + k, b = a + half;
+          final vR = re[b] * wr - im[b] * wi;
+          final vI = re[b] * wi + im[b] * wr;
+          re[b] = re[a] - vR;
+          im[b] = im[a] - vI;
+          re[a] += vR;
+          im[a] += vI;
+          final nwr = wr * wlenR - wi * wlenI;
+          wi = wr * wlenI + wi * wlenR;
+          wr = nwr;
+        }
+      }
+    }
   }
 }
 
@@ -563,6 +706,15 @@ class _MonitorPageState extends State<MonitorPage>
           color: _phaseColor,
           active: _fingerOn,
         ),
+        const SizedBox(height: 10),
+        _SpectrumPanel(
+          spectrum: _proc.spectrum,
+          minBpm: _proc.minBpm,
+          maxBpm: _proc.maxBpm,
+          bpm: _proc.bpm,
+          color: _phaseColor,
+          active: _fingerOn,
+        ),
       ],
     );
   }
@@ -732,9 +884,9 @@ class _WavePanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 130,
+      height: 104,
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.04),
         borderRadius: BorderRadius.circular(16),
@@ -832,6 +984,169 @@ class _WavePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _WavePainter old) => true;
+}
+
+/// Rounded translucent panel showing the live FFT power spectrum, with a marker
+/// at the detected BPM and a BPM axis.
+class _SpectrumPanel extends StatelessWidget {
+  const _SpectrumPanel({
+    required this.spectrum,
+    required this.minBpm,
+    required this.maxBpm,
+    required this.bpm,
+    required this.color,
+    required this.active,
+  });
+
+  final List<double> spectrum;
+  final double minBpm;
+  final double maxBpm;
+  final double bpm;
+  final Color color;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 96,
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'frequency spectrum',
+            style: TextStyle(
+              fontSize: 9,
+              letterSpacing: 2,
+              color: Colors.white.withValues(alpha: 0.3),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Expanded(
+            child: CustomPaint(
+              painter: _SpectrumPainter(
+                spectrum: active ? spectrum : const [],
+                minBpm: minBpm,
+                maxBpm: maxBpm,
+                bpm: active ? bpm : 0,
+                color: color,
+              ),
+              size: Size.infinite,
+            ),
+          ),
+          const SizedBox(height: 2),
+          // BPM axis ticks.
+          DefaultTextStyle(
+            style: TextStyle(
+              fontSize: 8,
+              color: Colors.white.withValues(alpha: 0.3),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('${minBpm.round()}'),
+                const Text('100'),
+                const Text('140'),
+                Text('${maxBpm.round()} bpm'),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SpectrumPainter extends CustomPainter {
+  _SpectrumPainter({
+    required this.spectrum,
+    required this.minBpm,
+    required this.maxBpm,
+    required this.bpm,
+    required this.color,
+  });
+
+  final List<double> spectrum;
+  final double minBpm;
+  final double maxBpm;
+  final double bpm;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (spectrum.length < 2) return;
+
+    final dx = size.width / (spectrum.length - 1);
+    double xFor(int i) => i * dx;
+    double yFor(double v) => size.height * (1 - v.clamp(0.0, 1.0) * 0.92);
+
+    // Filled area under the curve.
+    final area = Path()..moveTo(0, size.height);
+    for (int i = 0; i < spectrum.length; i++) {
+      area.lineTo(xFor(i), yFor(spectrum[i]));
+    }
+    area
+      ..lineTo(size.width, size.height)
+      ..close();
+    canvas.drawPath(
+      area,
+      Paint()..color = color.withValues(alpha: 0.16),
+    );
+
+    // The spectrum curve with a soft glow.
+    final line = Path();
+    for (int i = 0; i < spectrum.length; i++) {
+      final x = xFor(i), y = yFor(spectrum[i]);
+      i == 0 ? line.moveTo(x, y) : line.lineTo(x, y);
+    }
+    canvas.drawPath(
+      line,
+      Paint()
+        ..color = color.withValues(alpha: 0.35)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 5
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
+    );
+    canvas.drawPath(
+      line,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.8
+        ..strokeJoin = StrokeJoin.round,
+    );
+
+    // Vertical marker at the detected BPM.
+    if (bpm > 0 && maxBpm > minBpm) {
+      final t = ((bpm - minBpm) / (maxBpm - minBpm)).clamp(0.0, 1.0);
+      final mx = t * size.width;
+      canvas.drawLine(
+        Offset(mx, 0),
+        Offset(mx, size.height),
+        Paint()
+          ..color = color.withValues(alpha: 0.5)
+          ..strokeWidth = 1,
+      );
+      // Glowing dot at the peak top.
+      canvas.drawCircle(Offset(mx, yFor(1)), 3, Paint()..color = color);
+      canvas.drawCircle(
+        Offset(mx, yFor(1)),
+        7,
+        Paint()
+          ..color = color.withValues(alpha: 0.4)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SpectrumPainter old) => true;
 }
 
 class _ErrorPanel extends StatelessWidget {
